@@ -1,0 +1,647 @@
+# ✅ 트위터 수집·분석 (복수 카테고리/제품 지원, 본문 표기 그대로, 쿠션/세럼 규칙, 이벤트/세트 처리)
+
+import requests
+import time
+import pandas as pd
+import os
+import re
+from datetime import datetime, timedelta
+from dotenv import load_dotenv
+from openai import OpenAI
+from pytz import timezone
+from math import ceil
+import smtplib
+from email.message import EmailMessage
+from io import BytesIO
+from openpyxl import load_workbook
+from openpyxl.formatting.rule import DataBarRule
+from openpyxl.styles import Alignment
+
+# ========================= 기본 설정 =========================
+start_time = time.time()
+load_dotenv()
+APIFY_TOKEN = os.getenv("APIFY_TOKEN")
+OPENAI_API_KEY = os.getenv("OPENAI_API_KEY")
+client = OpenAI(api_key=OPENAI_API_KEY)
+
+kst = timezone("Asia/Seoul")
+now_kst = datetime.now(kst)
+base = now_kst.replace(hour=0, minute=0, second=0, microsecond=0)
+
+# ▶ 날짜 범위(테스트 편의): 어제 하루 or 2일
+DAY_WINDOW = 7  # 1~7로 조절2
+start_date_kst = base - timedelta(days=DAY_WINDOW)
+end_date_kst = base
+
+# ========================= 키워드/브랜드 ======================
+# 브랜드 수정
+keywords = [
+    ("ラカ", 10),
+    ("laka", 10),
+    ("デイジーク", 10),
+    ("daisque", 10),
+    # ("ロムアンド", 10),
+    # ("romand", 10),
+    # ("ヒンス", 10),
+    # ("hince", 10),
+    # ("ミルクタッチ", 10),
+    # ("milktouch", 10),
+    # ("ティルティル", 10),
+    # ("tirtir", 10),
+    # ("ミルフィー", 10),
+    # ("MilleFée", 10),
+    # ("ミニュム", 10),
+    # ("minum", 10),
+    # ("バニラコ", 10),
+    # ("BANILA CO", 10),
+    # ("ダルバ", 10),
+    # ("d'Alba", 10),
+    # ("ティーフィット", 10),
+    # ("tfit", 10),
+]
+
+brand_map = {
+    "ラカ": "laka",
+    "laka": "laka",
+    "デイジーク": "daisque",
+    "daisque": "daisque",
+    # "ロムアンド": "romand",
+    # "romand": "romand",
+    # "ヒンス": "hince",
+    # "hince": "hince",
+    # "ミルクタッチ": "milktouch",
+    # "milktouch": "milktouch",
+    # "ティルティル": "tirtir",
+    # "tirtir": "tirtir",
+    # "ミルフィー": "MilleFée",
+    # "MilleFee": "MilleFée",
+    # "millefee": "MilleFée",
+    # "MilleFée":"MilleFée",
+    # "ミニュム": "minum",
+    # "minum": "minum",
+    # "バニラコ": "BANILA CO",
+    # "banilaco": "BANILA CO",
+    # "banila co": "BANILA CO",
+    # "BANILA CO": "BANILA CO",
+    # "ダルバ": "d'Alba",
+    # "dalba": "d'Alba",
+    # "d'Alba": "d'Alba",
+    # "ティーフィット": "tfit",
+    # "tfit": "tfit"
+}
+
+# ========================= 필터 키워드 ========================
+# 'スキン'은 카테고리 판단에서 제외
+cosmetic_keywords = [
+    "UV","UVカット","日焼け止め","サンクリーム","uvケア","sunblock","SPF","PA",
+    "セラム","アンプル","エッセンス","PDRN","ナイアシン","ビタミンC","美容液","ヒアルロン酸",
+    "トナー","化粧水","化粧液","ローション","トナーパッド",
+    "クリーム","ジェルクリーム","クレンジングオイル","クレンジング","クレンジングフォーム","メイク落とし",
+    "洗顔","洗顔フォーム","パック","マスク","マスクパック","シートマスク",
+    "ミスト","フェイシャルミスト","スプレー","パッド","角質パッド",
+    "クッション","クッションファンデ","ファンデ","foundation","쿠션","팩트",
+    "リップ","リップバーム","リップティント","ティント","グロス","リップクリーム",
+    "アイクリーム","アイシャドウ","アイセラム","アイライナー",
+    "チーク","ブラッシャー","ピーリング","角質除去","スクラブ",
+    "プライマー","ベースプライマー","コンシーラー","マルチバーム",
+    "ガラスクッション","クッションガラス","カプセルセラム","美容機器","美顔器","入浴剤",
+    "3Dボリューミンググロス","3Dボリューミングティント",
+    "プリンポット","ジェリーポット","プリンポ","ジェリポ",
+    "ポケットアイパレット","ポケットチークパレット","グリッツストーンハイライター",
+    "シリコンリップブラシ","フィンガーライク","デュアルチークメロウ","デュアルチーク","化粧下地",
+]
+
+# ========================= 공통 프롬프트 ======================
+common_prompt = """
+あなたは日本のTwitter上のコスメ言及ツイートを分析するAIです。
+各ツイートについて、以下の2フィールドのみを厳密に出力します（1行=1ツイート）:
+- カテゴリ: <カテゴリ名1>、<カテゴリ名2>、...  （複数可・区切りは全角の「、」）
+- 製品名: <本文に実際にある表記1>、<本文に実際にある表記2>、...  （複数可・区切りは「、」）
+
+【強制ルール】
+- 製品名は「ツイート本文に実際に現れた連続した文字列」だけを使う。推測・翻訳・正規名称への置換・補完は一切禁止。
+- カテゴリは以下のホワイトリストから選ぶ（複数可・「、」で列挙）：
+  【化粧水／セラム／マスクパック／クレンジング／クッションファンデ／リップ／アイシャドウ／ハイライター／チーク／日焼け止め／その他／なし】
+- 本文にカテゴリ語が全く無い場合のみ「なし」を含めてよい。迷う場合は「その他」。
+- セラム統一: 「エッセンス／美容液／アンプル／세럼」はカテゴリとしては「セラム」に統一（本文の製品名はそのまま）。
+- クッション規則: 本文にクッション/ファンデ系の語があれば、カテゴリに「クッションファンデ」を必ず含める。製品名にも本文の該当表記をそのまま含める。
+- セット/キット/コフレ/福袋等で個別製品名が無い場合: カテゴリに「その他」を含め、製品名は「없음」。
+- イベント（例: メガ割）ツイートでも、本文に具体的な製品/カテゴリ語があれば全て抽出する。
+- 余計な文は出力しない。
+
+【出力形式（厳守）】
+トゥイート1: カテゴリ: <カテゴリ名…>、..., 製品名: <製品名…>、...
+トゥイート2: カテゴリ: <カテゴリ名…>、..., 製品名: <製品名…>、...
+"""
+
+# ========================= 브랜드별 프롬프트 ==================
+
+prompts = {
+    "laka": f"""{common_prompt}
+【LAKA 抽出ルール】
+- ツイート内の LAKA/ラカ に関連する製品名のみ抽出。
+- 出力時は製品名の前に必ず固定表記「LAKA」を付けて記録。
+- 製品名に番号が付いている場合、必ず番号も含めて1つの製品名として記録。
+- 製品名・番号・カテゴリ語は原文のまま。翻訳・変換・補完は禁止。
+- 「選んだ」「買った」「欲しい」等の動詞があっても、製品名が書かれていれば抽出。
+- は抽出しない。
+- 他ブランドの商品を LAKA に紐づけない。
+""",
+    "dasique": f"""{common_prompt}
+
+【DASIQUE 抽出ルール】
+- ツイート内に Dasique/デイジーク が登場する場合、
+  必ずブランド名「dasique」を先頭につけて製品名を抽出する。
+- 抽出対象は「製品名・カラー名・シリーズ名・コレクション名」などの
+  固有の商品名のみ。色説明や形容表現は含めない。
+- 番号がある場合は製品名と番号をまとめて1つとして扱う。
+- 製品名・番号・表記ゆれは原文のまま記録し、翻訳・変換は禁止。
+- 曖昧な表現 は除外。
+- 他ブランドの情報は紐づけない。
+"""
+#     "romand": f"""{common_prompt}
+# ※ ロムアンド補足:
+# - リップ/ティント関連語（リップ、ティント、グロス）があればカテゴリに必ず「リップ」を含める。
+# - パレット/シャドウ関連語（アイシャドウ、シャドウ）があればカテゴリに必ず「アイシャドウ」を含める。
+# - 色名・番号・パレット名などは本文にある表記だけをそのまま製品名に列挙。推測・翻訳は禁止。""",
+#     "hince": f"""{common_prompt}
+# ※ ヒンス補足:
+# - クッション/ファンデ系の語（クッション、ファンデ、foundation）が本文にあればカテゴリに必ず「クッションファンデ」を含める。
+# - グロウ/ジェルティント系の語（グロウティント、ジェルティント）があればカテゴリに「リップ」を含める。
+# - 製品名は本文にある表記（色名・番号含む）だけをそのまま列挙。推測・翻訳は禁止。""",
+#     "milktouch": f"""{common_prompt}
+# ※ ミルクタッチ補足:
+# - パッド関連語（トナーパッド など）が本文にあればカテゴリに「化粧水」を含める。
+# - クレンジング/洗顔系の語（クレンジングフォーム、洗顔 など）があればカテゴリに「クレンジング」を含める。
+# - 製品名は本文にある表記のみ（容量・番号も本文にある場合だけ）。推測・翻訳は禁止。""",
+#     "tirtir": f"""{common_prompt}
+# ※ ティルティル補足:
+# - クッション/ファンデ関連語（クッション、ファンデーション、foundation など）が本文にあればカテゴリに「クッションファンデ」を含める。
+# - ティント/リップ関連語（リップ、ティント、グロス など）が本文にあればカテゴリに「リップ」を含める。
+# - 製品名は本文にある表記のみ（色名・番号も本文にある場合だけ）。推測・翻訳は禁止。""",
+#     "MilleFée": f"""{common_prompt}
+# ※ ミルフィー補足:
+# - パレット/シャドウ関連語（アイシャドウ、シャドウ、パレット など）が本文にあればカテゴリに「アイシャドウ」を含める。
+# - 製品名は本文にある表記のみ（色名・番号も本文にある場合だけ）。推測・翻訳は禁止。""",
+#     "minum": f"""{common_prompt}
+# ※ minum補足:
+# - ティント/リップ関連語（リップ、ティント、グロス など）が本文にあればカテゴリに「リップ」を含める。
+# - 製品名は本文にある表記のみ（色名・番号も本文にある場合だけ）。推測・翻訳は禁止。""",
+#     "BANILA CO": f"""{common_prompt}
+# ※ バニラコ補足:
+# - クレンジング/スキンケア関連語（クレンジングバーム、クレンジング、洗顔 など）が本文にあればカテゴリに「クレンジング」や「化粧水」を含める。
+# - クッション/ファンデ関連語（クッション、ファンデーション、foundation など）があればカテゴリに「クッションファンデ」を含める。
+# - 製品名は本文にある表記のみ（容量・番号も本文にある場合だけ）。推測・翻訳は禁止。""",
+#     "d'Alba": f"""{common_prompt}
+# ※ ダルバ補足:
+# - 日焼け止め/UV関連語（サンクリーム、日焼け止め、UV、SPF、PA など）が本文にあればカテゴリに「日焼け止め」を含める。
+# - 製品名は本文にある表記のみ（容量・番号も本文にある場合だけ）。推測・翻訳は禁止。""",
+#     "tfit": f"""{common_prompt}
+# ※ tfit補足:
+# - コンシーラー関連語（コンシーラー など）が本文にあればカテゴリに「ハイライター」を含める。
+# - BB/ファンデ関連語（BBクリーム、ファンデーション、foundation など）があればカテゴリに「クッションファンデ」を含める。
+# - 製品名は本文にある表記のみ（容量・番号も本文にある場合だけ）。推測・翻訳は禁止。""",
+#     "メガ割": f"""{common_prompt}
+# ※ メガ割補足:
+# - イベントでも本文にある全てのカテゴリ語/製品表記を抽出し列挙する。"""
+}
+
+# ========================= 헬퍼들 ============================
+def url_strip(text: str) -> str:
+    return re.sub(r"http\S+|www\.\S+", "", text).strip()
+
+def contains_japanese(text: str) -> bool:
+    return re.search(r"[ぁ-んァ-ン一-龥]", text) is not None
+
+def format_date(d):
+    try:
+        return datetime.strptime(d, "%a %b %d %H:%M:%S %z %Y")
+    except:
+        return None
+
+def format_number(n):
+    try:
+        if isinstance(n, str):
+            n = n.strip().replace(",", "")
+            if "万" in n or "만" in n:
+                return int(float(re.sub(r"[^\d.]", "", n)) * 10000)
+            elif "K" in n.upper():
+                return int(float(re.sub(r"[^\d.]", "", n)) * 1000)
+            return int(float(n))
+        return int(n)
+    except:
+        return None
+
+# 카테고리 화이트리스트/별칭/키워드
+CANON = ["化粧水","セラム","マスクパック","クレンジング","クッションファンデ",
+         "リップ","アイシャドウ","ハイライター","チーク","日焼け止め","その他","なし"]
+CANON_SET = set(CANON)
+
+ALIAS = {
+    # 化粧水
+    "トナー":"化粧水","化粧液":"化粧水","トナーパッド":"化粧水","토너":"化粧水","토너패드":"化粧水",
+    # セラム
+    "エッセンス":"セラム","美容液":"セラム","アンプル":"セラム","에센스":"セラム","앰플":"セラム","세럼":"セラム",
+    # クレンジング
+    "クレンジングバーム":"クレンジング","クレンジングフォーム":"クレンジング","クレンジングオイル":"クレンジング",
+    "洗顔":"クレンジング","メイク落とし":"クレンジング","클렌징폼":"クレンジング","클렌징오イル":"クレンジング","세안":"クレンジング",
+    # リップ
+    "リップティント":"リップ","ティント":"リップ","グロス":"リップ","リップバーム":"リップ","リップスティック":"リップ",
+    "틴트":"リップ","립틴트":"リップ","립글로ス":"リップ","립밤":"リップ","립스틱":"リップ","lip tint":"リップ","gloss":"リップ",
+    # クッションファンデ
+    "クッション":"クッションファンデ","クッションファンデーション":"クッションファンデ","ファンデ":"クッションファンデ",
+    "ファンデーション":"クッションファンデ","foundation":"クッションファンデ","쿠션":"クッションファンデ","쿠션팩트":"クッションファンデ",
+    # マスクパック
+    "マスク":"マスクパック","シートマスク":"マスクパック","パック":"マスクパック","팩":"マスクパック","마스크팩":"マスクパック",
+    # 하이라이터/섀도우
+    "ハイライト":"ハイライター","하이라이터":"ハイライター",
+    "シャドウ":"アイシャドウ","シャドー":"アイシャドウ","섀도우":"アイシャドウ","아이섀도우":"アイシャドウ",
+    # 日焼け止め
+    "UV":"日焼け止め","UVカット":"日焼け止め","サンクリーム":"日焼け止め","sunblock":"日焼け止め",
+    "uvケア":"日焼け止め","SPF":"日焼け止め","PA":"日焼け止め",
+}
+
+CATEGORY_HINTS = {
+    "セラム": ["セラム","エッセンス","美容液","アンプル","에센스","앰플","세럼"],
+    "マスクパック": ["マスク","シートマスク","パック","팩","마스크팩"],
+    "クッションファンデ": ["クッション","ファンデ","ファンデーション","foundation","쿠션","팩트","ガラスクッション","クッションガラス"],
+    "リップ": ["ティント","リップ","グロス","バーム","립","틴트","글로스","립밤","립スティック","lip"],
+    "クレンジング": ["クレンジング","洗顔","メイク落とし","클렌징","세안","オイル","폼"],
+    "日焼け止め": ["日焼け止め","UV","UVカット","サンクリーム","sunblock","uvケア","SPF","PA"],
+    "アイシャドウ": ["アイシャドウ","シャドウ","シャドー","섀도우","아이섀도우"],
+    "ハイライター": ["ハイライター","ハイライト","하이라이터"],
+    "化粧水": ["化粧水","トナー","化粧液","トナーパッド","토너","토너패드"], # 'スキン' 제외
+}
+
+SET_HINTS = ["セット","キット","同梱","ミニチュア","ミニサイズ","トライアル","コフレ","福袋","BOX","バンドル","bundle","セット内容","ミニ"]
+
+def split_list_field(s: str):
+    """모델이 출력한 '、' 구분 목록을 안전하게 분리"""
+    if s is None:
+        return []
+    s = s.strip()
+    if not s:
+        return []
+    parts = re.split(r"[、,]", s)  # 혹시 콤마가 섞이면 같이 분리
+    return [p.strip() for p in parts if p.strip()]
+
+def uniq_keep_order(seq):
+    seen = set()
+    out = []
+    for x in seq:
+        if x not in seen:
+            seen.add(x)
+            out.append(x)
+    return out
+
+def map_to_canon_categories(tokens):
+    """토큰들 → CANON 정규화(복수 허용)"""
+    found = []
+    for t in tokens:
+        if t in CANON_SET:
+            found.append(t)
+            continue
+        if t in ALIAS:
+            found.append(ALIAS[t])
+            continue
+        # 부분 포함 힌트
+        for canon, hints in CATEGORY_HINTS.items():
+            if any(h in t for h in hints):
+                found.append(canon)
+                break
+    if not found:
+        return []
+    # 세럼 통일은 이미 ALIAS/HINTS로 커버됨
+    return uniq_keep_order([c for c in found if c in CANON_SET])
+
+def cushion_terms_from_text(text):
+    """본문에서 쿠션/파데 관련 표면형을 추출(그대로 제품명에 넣기용)"""
+    t = url_strip(text)
+    candidates = []
+    # 대표 패턴들 (등장 순서대로)
+    patterns = [
+        r"(ガラスクッション|クッションガラス)",
+        r"(クッションファンデーション|クッションファンデ|クッション|ファンデーション|ファンデ|foundation)",
+        r"(쿠션팩트|쿠션)",
+    ]
+    for pat in patterns:
+        for m in re.finditer(pat, t, flags=re.I):
+            candidates.append(m.group(0))
+    return uniq_keep_order(candidates)
+
+def has_set_hint(text):
+    t = url_strip(text)
+    return any(h in t for h in SET_HINTS)
+
+# ========================= GPT 호출/파서 ======================
+def analyze_batch_gpt_multi(texts, prompt):
+    """
+    복수 카테고리/제품을 '、'로 나열하는 포맷:
+    トゥイートN: カテゴリ: A、B、C, 製品名: x、y、z
+    """
+    user_prompt = ""
+    clean_store = []
+    for i, text in enumerate(texts, start=1):
+        cleaned = url_strip(text)
+        clean_store.append(cleaned)
+        user_prompt += f"トゥイート{i}: {cleaned}\n"
+
+    # 포맷 가드
+    format_guard = """
+必ず各行は次の形式のみで出力（余計な文禁止）:
+トゥイート1: カテゴリ: <カテゴリ名…>、..., 製品名: <製品名…>、...
+トゥイート2: カテゴリ: <カテゴリ名…>、..., 製品名: <製品名…>、...
+"""
+
+    try:
+        response = client.responses.create(
+            model="gpt-5",
+            instructions=(prompt.strip() + "\n" + format_guard),
+            input=user_prompt.strip(),
+            reasoning={"effort": "minimal"},
+        )
+        reply = getattr(response, "output_text", "").strip()
+        if not reply and hasattr(response, "choices"):
+            reply = response.choices[0].message.content.strip()
+    except Exception as e:
+        print(f"GPT 실패: {e}")
+        return [("なし", "없음")] * len(texts)
+
+    # ---- 파싱 ----
+    rows = re.split(r"(?:トゥイート)\s*\d+\s*[:：]", reply)
+    out = []
+    for idx, chunk in enumerate(rows[1:], start=0):
+        line = chunk.strip().replace("\u3000", " ")
+        # 라벨 추출
+        m_cat = re.search(r"カテゴリ\s*[:：]\s*([^\n,]+)", line)
+        m_prod = re.search(r"製品名\s*[:：]\s*([^\n]+)", line)
+
+        cats_raw = split_list_field(m_cat.group(1) if m_cat else "")
+        prods_raw = split_list_field(m_prod.group(1) if m_prod else "")
+
+        # ====== Validator ======
+        # 1) 카테고리 정규화(복수)
+        cats = map_to_canon_categories(cats_raw)
+
+        # 2) 제품명은 반드시 해당 트윗 본문 substring이어야 함
+        text_clean = clean_store[idx]
+        prods = []
+        for p in prods_raw:
+            if p and p != "없음" and p in text_clean:
+                prods.append(p)
+        prods = uniq_keep_order(prods)
+
+        # 3) 쿠션 보정: 본문에 쿠션/파데 단서가 있으면
+        cushion_surfaces = cushion_terms_from_text(text_clean)
+        if cushion_surfaces:
+            if "クッションファンデ" not in cats:
+                cats.append("クッションファンデ")
+            # 제품명에 쿠션 표면형이 하나도 없다면 본문에서 캡처한 표면형 추가
+            if not any(any(kw in p for kw in ["クッション","ファンデ","foundation","쿠션","팩트"]) for p in prods):
+                prods.extend(cushion_surfaces)
+
+        # 4) 세트 보정: 세트 문맥 + 제품명 비어있으면
+        if has_set_hint(text_clean) and not prods:
+            if "その他" not in cats:
+                cats.append("その他")
+            prods = ["없음"]
+
+        # 5) 최종 안전장치
+        cats = [c for c in cats if c in CANON_SET]
+        cats = uniq_keep_order(cats)
+        if not cats:
+            # 본문에 카테고리 단서가 진짜 없으면 "なし", 있으면 "その他"
+            any_hint = any(any(h in text_clean for h in hs) for hs in CATEGORY_HINTS.values())
+            cats = ["その他"] if any_hint or has_set_hint(text_clean) else ["なし"]
+        if not prods:
+            prods = ["없음"]
+
+        # 상한(문장 길이 폭주 방지)
+        cats = cats[:8]
+        prods = prods[:12]
+
+        out.append(("、".join(cats), "、".join(prods)))
+
+    # 결과 크기 보정
+    if len(out) < len(texts):
+        out += [("なし","없음")] * (len(texts) - len(out))
+    return out
+
+# ========================= 수집 ==============================
+all_data = []
+final_meta = {}
+
+for keyword, max_items in keywords:
+    brand = brand_map[keyword]
+    print(f"▶️ 키워드 '{keyword}' 수집 시작...")
+
+    all_raw = []
+    for day_offset in range(DAY_WINDOW):
+        day = base - timedelta(days=day_offset + 1)
+        next_day = day + timedelta(days=1)
+        since_str = day.strftime("%Y-%m-%d")
+        until_str = next_day.strftime("%Y-%m-%d")
+        search_query = f"{keyword} since:{since_str} until:{until_str}"
+
+        ACTOR_ID = "kaitoeasyapi~twitter-x-data-tweet-scraper-pay-per-result-cheapest"
+        start_url = f"https://api.apify.com/v2/acts/{ACTOR_ID}/runs?token={APIFY_TOKEN}"
+        payload = {"searchTerms":[search_query], "mode":"top", "maxItems":max_items, "language":"ja"}
+
+        try:
+            res = requests.post(start_url, json=payload, timeout=30)
+            run_id = res.json()["data"]["id"]
+        except Exception as e:
+            print(f"  ⚠️ 실행 시작 실패: {e}")
+            continue
+
+        status = "RUNNING"
+        stall = 0
+        while status in ["RUNNING","READY"]:
+            time.sleep(5)
+            try:
+                check = requests.get(f"https://api.apify.com/v2/actor-runs/{run_id}?token={APIFY_TOKEN}", timeout=30)
+                js = check.json()
+                status = js["data"]["status"]
+                dataset_id = js["data"].get("defaultDatasetId")
+            except Exception:
+                stall += 1
+                print("  ⚠️ 상태 확인 실패(비JSON/네트워크). 재시도…")
+                if stall > 8:
+                    print("  ❌ 상태 확인 포기")
+                    break
+                continue
+            print(f"  ⏳ {since_str} 상태: {status}")
+            if status in ["SUCCEEDED","FAILED","ABORTED","TIMED-OUT"]:
+                break
+
+        if not dataset_id:
+            continue
+        data_url = f"https://api.apify.com/v2/datasets/{dataset_id}/items?token={APIFY_TOKEN}&format=json&clean=true"
+        try:
+            raw = requests.get(data_url, timeout=60).json()
+        except Exception:
+            print("  ⚠️ 데이터 JSON 파싱 실패 → 빈 배열")
+            raw = []
+        print(f"  📥 {since_str} 수집 {len(raw)}건")
+        all_raw.extend(raw)
+
+    # 필터링/중복
+    for item in all_raw:
+        url = item.get("twitterUrl")
+        if not url:
+            continue
+        dt = format_date(item.get("createdAt"))
+        if not dt:
+            continue
+        if item.get("isReply"):
+            continue
+        text = item.get("text", "")
+        if not contains_japanese(text):
+            continue
+        if not (start_date_kst.date() <= dt.date() < end_date_kst.date()):
+            continue
+
+        if url in final_meta:
+            # 일본어 키워드 우선으로 갱신(브랜드 교정)
+            prev_kw = final_meta[url]["키워드"]
+            if re.search(r"[ぁ-んァ-ン一-龥]", keyword) and not re.search(r"[ぁ-んァ-ン一-龥]", prev_kw):
+                final_meta[url]["키워드"] = keyword
+                final_meta[url]["브랜드"] = brand
+            continue
+
+        final_meta[url] = {
+            "본문": text,
+            "이름": item.get("author", {}).get("name"),
+            "팔로워 수": format_number(item.get("author", {}).get("followers")),
+            "팔로윙 수": format_number(item.get("author", {}).get("following")),
+            "조회 수": format_number(item.get("viewCount")),
+            "트윗URL": url,
+            "작성일": dt.strftime("%Y-%m-%d"),
+            "키워드": keyword,
+            "브랜드": brand,
+        }
+
+# ========================= 분석 ==============================
+if final_meta:
+    print("\n✅ 최종 수집된 날짜:", set(v["작성일"] for v in final_meta.values()))
+    df = pd.DataFrame(final_meta.values())
+
+    # for date, day_group in df.groupby("작성일"):
+    #     print(f"\n📅 날짜: {date} - 트윗 {len(day_group)}건 분석 중...")
+    #     top_view = day_group.sort_values("조회 수", ascending=False).head(max(1, ceil(len(day_group)*0.1)))
+    #     top_follow = day_group.sort_values("팔로워 수", ascending=False).head(max(1, ceil(len(day_group)*0.1)))
+    #     df_top = pd.concat([top_view, top_follow]).drop_duplicates(subset="트윗URL")
+    #     df_top = df_top.drop_duplicates(subset="본문")
+    for date, day_group in df.groupby("작성일"):
+        print(f"\n📅 날짜: {date} - 트윗 {len(day_group)}건 분석 중...")
+
+        TOP_PCT = 0.20  # 상위 20%
+        n_top = max(1, ceil(len(day_group) * TOP_PCT))
+
+        # 조회수 기준으로만 상위 20% 선택
+        df_top = day_group.sort_values("조회 수", ascending=False).head(n_top)
+
+        # 중복 트윗/본문 정리(선택) - 높은 조회수 정렬 후이므로 상위건이 남음
+        df_top = df_top.drop_duplicates(subset="트윗URL")
+        df_top = df_top.drop_duplicates(subset="본문")
+
+        # 뷰티 키워드 필터
+        df_top = df_top[df_top["본문"].apply(lambda x: any(k in x for k in cosmetic_keywords))]
+        if df_top.empty:
+            print(f"  ⚠️ [{date}] 뷰티 관련 없음 → 스킵")
+            continue
+
+        print(f"[{date}] after dedup: {len(df_top)}")
+
+        # ★ 브랜드별로 프롬프트 분리 호출
+        processed = []
+        for brand, sub in df_top.groupby("브랜드"):
+            texts = sub["본문"].tolist()
+            prompt = prompts.get(brand, common_prompt)
+
+            results = []
+            for i in range(0, len(texts), 5):
+                batch = texts[i:i+5]
+                print(f"  🤖 GPT({brand}) 분석… ({i+1}~{i+len(batch)})")
+                results.extend(analyze_batch_gpt_multi(batch, prompt))
+
+            # 결과 크기 정합성/보정
+            if not results:
+                print(f"  ↳ 결과 없음({brand}) → 스킵")
+                continue
+            if len(results) != len(sub):
+                print(f"  ⚠️ 크기 불일치({brand}) → min 사용")
+            n = min(len(results), len(sub))
+            sub2 = sub.iloc[:n].copy()
+            cats, prods = zip(*results[:n])
+            sub2["카테고리"] = list(cats)
+            sub2["제품명"] = list(prods)
+            processed.append(sub2)
+
+        if processed:
+            all_data.append(pd.concat(processed, ignore_index=True))
+
+# ========================= 저장/메일 ==========================
+# 브랜드 수정
+if all_data:
+    final_df = pd.concat(all_data, ignore_index=True)
+    preferred_order = [
+        "デイジーク", "numbuzin", "デイジーク", "daisque ",
+        "ロムアンド", "romand ", "ヒンス", "hince ",
+        "ミルクタッチ", "milktouch ", "fwee", "メガ割"
+    ]
+    order_map = {b:i for i,b in enumerate(preferred_order)}
+    final_df["정렬순서"] = final_df["브랜드"].map(lambda b: order_map.get(b, len(order_map)))
+    final_df = final_df.sort_values(by=["정렬순서","브랜드","작성일"], ascending=[True,True,True]).drop(columns=["정렬순서"])
+else:
+    print("⚠️ 분석 가능한 행 없음 → 빈 결과 생성")
+    final_df = pd.DataFrame(columns=["본문","이름","팔로워 수","팔로윙 수","조회 수","트윗URL","작성일","키워드","브랜드","카테고리","제품명"])
+
+filename = f"(top)_Daily_tw_{end_date_kst.strftime('%y%m%d')}.xlsx"
+output_path = os.path.join(os.getcwd(), filename)
+final_df.to_excel(output_path, index=False)
+print(f"엑셀 파일 저장 완료: {output_path}")
+
+def send_excel_email(subject, body, to_email, df):
+    from_email = os.getenv("EMAIL_ADDRESS")
+    email_password = os.getenv("EMAIL_PASSWORD")
+    buffer = BytesIO(); df.to_excel(buffer, index=False); buffer.seek(0)
+
+    wb = load_workbook(buffer); ws = wb.active
+    column_widths = {'C': 13.7, 'E': 13.7, 'G': 9.8, 'J': 8.5, "K": 56}
+    for col_letter, width in column_widths.items():
+        ws.column_dimensions[col_letter].width = width
+        for row in ws.iter_rows(min_row=2, max_row=ws.max_row, min_col=10, max_col=10):
+            for cell in row:
+                cell.alignment = Alignment(horizontal='center', vertical='center')
+    if ws.max_row >= 2:
+        for col in ['C','E']:
+            color = "63BE7B" if col != 'E' else "FF5555"
+            rule = DataBarRule(start_type='num', start_value=0, end_type='max', color=color)
+            ws.conditional_formatting.add(f"{col}2:{col}{ws.max_row}", rule)
+
+    buffer2 = BytesIO(); wb.save(buffer2); buffer2.seek(0)
+    msg = EmailMessage()
+    msg["Subject"] = subject; msg["From"] = from_email; msg["To"] = to_email
+    msg.set_content(body)
+    msg.add_attachment(buffer2.read(), maintype="application",
+                       subtype="vnd.openxmlformats-officedocument.spreadsheetml.sheet",
+                       filename=f"Daily_tw_{end_date_kst.strftime('%y%m%d')}.xlsx")
+    try:
+        with smtplib.SMTP_SSL("smtp.gmail.com", 465) as smtp:
+            smtp.login(from_email, email_password); smtp.send_message(msg)
+        print("✅ 이메일 전송 완료")
+    except Exception as e:
+        print(f"⚠️ 이메일 전송 실패: {e}")
+
+send_excel_email(
+    subject=f"[{now_kst.strftime('%y%m%d')}] 트위터 키워드 스크래핑 결과",
+    body=(f"첨부파일은 {start_date_kst.strftime('%Y.%m.%d %H:%M')} ~ "
+          f"{(end_date_kst - timedelta(seconds=1)).strftime('%Y.%m.%d %H:%M')} 기간의 상위 10% 분석 결과입니다."),
+    # to_email=["ydh51216@gmail.com", "ga.mah@benow.co.kr", "mkt_j4pt@benow.co.kr", "yerin.k@benow.co.kr"],
+    to_email=["diana0305@wemarketing.co.kr"],
+    df=final_df
+)
+
+elapsed = time.time() - start_time
+print(f"✅ 분석 완료: {filename} | 총 {len(final_df)}건 | 소요 시간: {elapsed:.1f}초")
