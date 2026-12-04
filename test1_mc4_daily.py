@@ -946,7 +946,7 @@ send_excel_email(
     subject=f"[{now_kst.strftime('%y%m%d')}] 트위터 키워드 스크래핑 결과",
     body=(f"첨부파일은 {start_date_kst.strftime('%Y.%m.%d %H:%M')} ~ "
           f"{(end_date_kst - timedelta(seconds=1)).strftime('%Y.%m.%d %H:%M')} 기간의 상위 10% 분석 결과입니다."),
-    to_email=["diana0305@wemarketing.co.kr"],
+    to_email=["recipient5@example.com"],
     df=final_df
 )
 
